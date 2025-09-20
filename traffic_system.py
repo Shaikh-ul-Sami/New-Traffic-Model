@@ -50,6 +50,10 @@ class TrafficSystem:
             'YELLOW': self._handle_state_yellow, # Logic for when the main light is YELLOW
         }
 
+        # --- NEW: Lane Management ---
+        self.current_green_lane = None
+        self.last_green_time = {lane: 0 for lane in constants.LANES}
+
     def update_detection_results(self, lane, vehicle_count, ambulance_detected):
         """Updates the system's state based on the latest video frame analysis."""
         self.density_per_lane[lane] = vehicle_count
@@ -88,6 +92,9 @@ class TrafficSystem:
             for lane in self.phase_map[self.active_phase]:
                 self.light_states[lane] = 'RED'
             self.active_phase = 'EW' if self.active_phase == 'NS' else 'NS'
+
+        # --- NEW: Update Traffic State Logic ---
+        self.update_traffic_state()
 
     def _get_time_ms(self):
         """Returns the current time in milliseconds."""
@@ -202,3 +209,51 @@ class TrafficSystem:
             cv2.circle(frame, pos, 15, color, -1) # Draw a filled circle
 
         return frame
+
+    # --- NEW: Lane Management Methods ---
+
+    def calculate_lane_priority(self, lane):
+        """Calculate priority score for a lane based on multiple factors"""
+        score = 0
+        
+        # Base density score (0-100)
+        score += self.density_per_lane[lane] * 10
+        
+        # Wait time bonus (prevent starvation)
+        if lane != self.current_green_lane:
+            wait_time = time.time() - self.last_green_time.get(lane, 0)
+            score += min(wait_time * 5, 50)  # Max 50 points for waiting
+            
+        # Emergency vehicle priority
+        if self.siren_heard and self.emergency_vehicle_lane == lane:
+            score += 1000  # Highest priority for emergency vehicles
+            
+        # Heavy congestion bonus
+        if self.density_per_lane[lane] > 0.8:  # 80% density
+            score += 30
+            
+        return score
+
+    def update_traffic_state(self):
+        """Main logic to determine which lane gets green light"""
+        # Calculate scores for all lanes
+        lane_scores = {
+            lane: self.calculate_lane_priority(lane) 
+            for lane in self.density_per_lane.keys()
+        }
+        
+        # Get lane with highest priority
+        next_green_lane = max(lane_scores.items(), key=lambda x: x[1])[0]
+        
+        # Minimum green light duration (15 seconds)
+        if time.time() - self.green_light_timer < 15 and self.current_green_lane:
+            return self.current_green_lane
+            
+        # Switch to new lane if priority is significantly higher
+        if (self.current_green_lane is None or 
+            lane_scores[next_green_lane] > lane_scores[self.current_green_lane] * 1.2):
+            self.current_green_lane = next_green_lane
+            self.green_light_timer = time.time()
+            self.last_green_time[next_green_lane] = time.time()
+            
+        return self.current_green_lane

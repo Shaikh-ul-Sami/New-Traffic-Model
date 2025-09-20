@@ -8,8 +8,18 @@
 # --- Model Configuration ---
 YOLO_MODEL_PATH = "yolov8n.pt"
 
-PROCESS_EVERY_NTH_FRAME = 15 # Process even fewer frames to save significant CPU
-RESIZE_WIDTH = 480           # Smaller resolution for faster YOLO processing
+# --- Video Processing Settings ---
+RESIZE_WIDTH = 640           # Standard YOLO input width
+RESIZE_HEIGHT = 480          # 4:3 aspect ratio for traffic cameras
+PROCESS_EVERY_NTH_FRAME = 15 # Process every Nth frame to reduce CPU load
+
+# Maximum dimensions for any video input
+MAX_INPUT_WIDTH = 1920
+MAX_INPUT_HEIGHT = 1080
+
+# Minimum dimensions required for reliable detection
+MIN_INPUT_WIDTH = 320
+MIN_INPUT_HEIGHT = 240
 
 # --- Siren Detection ---
 SIREN_FREQUENCY_RANGE = (700, 1500)  
@@ -19,7 +29,8 @@ SIREN_CONFIRMATION_COUNT = 4
 
 # --- Traffic & Vehicle Detection ---
 HIGH_DENSITY_THRESHOLD = 10
-VEHICLE_CLASSES = ['car', 'motorcycle', 'bus', 'truck']
+VEHICLE_CLASSES = [2, 5, 7]  # car, bus, truck
+AMBULANCE_CLASS = 8
 EMERGENCY_VEHICLE_CLASSES = ['ambulance', 'fire truck', 'police car', 'bus', 'truck']
 
 # --- Traffic Light Timings (in milliseconds) ---

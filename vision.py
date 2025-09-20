@@ -2,7 +2,8 @@
 
 import cv2
 import threading
-import time
+import numpy as np
+import time  # Add this import
 from ultralytics import YOLO
 import constants
 
@@ -11,25 +12,34 @@ class VisionProcessor:
     Handles video capture, frame resizing, and object detection.
     """
     def __init__(self, video_source=0, lane_name="default"):
+        """Initialize the vision processor with proper resolution handling"""
         self.model = YOLO(constants.YOLO_MODEL_PATH)
         self.video_source = video_source
         self.lane_name = lane_name
 
-        # --- FIX: Conditionally apply backend based on source type ---
-        if isinstance(self.video_source, int):
-            # For webcams (integer index), use VFW as it was the only one that worked.
-            self.cap = cv2.VideoCapture(self.video_source, cv2.CAP_VFW)
-        else:
-            # For video files (string path), use the default backend which is best for files.
-            self.cap = cv2.VideoCapture(self.video_source)
-
+        # Initialize video capture
+        self.cap = cv2.VideoCapture(video_source)
         if not self.cap.isOpened():
-            raise IOError(f"Cannot open video source for lane '{self.lane_name}': {video_source}.")
+            raise ValueError(f"Failed to open video source: {video_source}")
 
+        # Set initial capture resolution
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, constants.MAX_INPUT_WIDTH)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, constants.MAX_INPUT_HEIGHT)
+
+        # Get actual capture resolution
         self.frame_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.frame_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        aspect_ratio = self.frame_height / self.frame_width
-        self.new_height = int(constants.RESIZE_WIDTH * aspect_ratio)
+
+        # Validate minimum resolution requirements
+        if self.frame_width < constants.MIN_INPUT_WIDTH or self.frame_height < constants.MIN_INPUT_HEIGHT:
+            raise ValueError(f"Video resolution too low: {self.frame_width}x{self.frame_height}")
+
+        # Calculate resize dimensions maintaining aspect ratio
+        self.resize_dimensions = self._calculate_resize_dimensions()
+        
+        print(f"[{self.lane_name}] Camera initialized:")
+        print(f"  Original: {self.frame_width}x{self.frame_height}")
+        print(f"  Resized: {self.resize_dimensions[0]}x{self.resize_dimensions[1]}")
 
         # --- Threading for Lag-Free Video ---
         self.latest_frame = None
@@ -37,6 +47,43 @@ class VisionProcessor:
         self.running = True
         self.thread = threading.Thread(target=self._reader, daemon=True)
         self.thread.start()
+
+        self.resize_width = self.resize_dimensions[0]   # Add these two lines
+        self.resize_height = self.resize_dimensions[1]  # to fix the reference
+
+    def _calculate_resize_dimensions(self):
+        """Calculate resize dimensions while maintaining aspect ratio"""
+        aspect_ratio = self.frame_width / self.frame_height
+        target_aspect = constants.RESIZE_WIDTH / constants.RESIZE_HEIGHT
+
+        if aspect_ratio > target_aspect:
+            # Width limited
+            new_width = constants.RESIZE_WIDTH
+            new_height = int(new_width / aspect_ratio)
+        else:
+            # Height limited
+            new_height = constants.RESIZE_HEIGHT
+            new_width = int(new_height * aspect_ratio)
+
+        return (new_width, new_height)
+
+    def _resize_and_pad(self, frame):
+        """Resize frame and add padding to reach target dimensions"""
+        # Resize while maintaining aspect ratio
+        resized = cv2.resize(frame, self.resize_dimensions)
+
+        # Create black padding
+        padded = np.zeros((constants.RESIZE_HEIGHT, constants.RESIZE_WIDTH, 3), dtype=np.uint8)
+        
+        # Calculate padding offsets
+        y_offset = (constants.RESIZE_HEIGHT - resized.shape[0]) // 2
+        x_offset = (constants.RESIZE_WIDTH - resized.shape[1]) // 2
+        
+        # Insert resized image into padded frame
+        padded[y_offset:y_offset + resized.shape[0], 
+               x_offset:x_offset + resized.shape[1]] = resized
+        
+        return padded
 
     def _reader(self):
         """Reads frames from the video source in a background thread."""
@@ -69,32 +116,110 @@ class VisionProcessor:
         # If we still don't have a frame after waiting, return failure.
         return False, None
 
-    def process_frame(self):
-        """
-        Reads a frame, performs detection, and returns results.
-        Returns a tuple: (annotated_frame, vehicle_count, ambulance_detected)
-        """
-        success, frame = self.read()
-        if not success:
-            return None, 0, False
-
-        resized_frame = cv2.resize(frame, (constants.RESIZE_WIDTH, self.new_height))
-        results = self.model(resized_frame, verbose=False)
-        
-        # By default, plot() draws boxes, confidence scores, and labels.
-        # This is more explicit and ensures you see the detections.
-        annotated_frame = results[0].plot()
-
-        vehicle_count = 0
-        ambulance_detected = False
-        for box in results[0].boxes:
-            label = self.model.names[int(box.cls[0])]
-            if label in constants.VEHICLE_CLASSES: vehicle_count += 1
-            if label in constants.EMERGENCY_VEHICLE_CLASSES: ambulance_detected = True
-
-        return annotated_frame, vehicle_count, ambulance_detected
+    def process_frame(self, frame):
+        """Process a frame section from 360° view"""
+        try:
+            # Resize frame while maintaining aspect ratio
+            frame = cv2.resize(frame, (self.resize_width, self.resize_height))
+            
+            # Add padding if needed to reach target size
+            if frame.shape[:2] != (constants.RESIZE_HEIGHT, constants.RESIZE_WIDTH):
+                top = (constants.RESIZE_HEIGHT - frame.shape[0]) // 2
+                bottom = constants.RESIZE_HEIGHT - frame.shape[0] - top
+                left = (constants.RESIZE_WIDTH - frame.shape[1]) // 2
+                right = constants.RESIZE_WIDTH - frame.shape[1] - left
+                frame = cv2.copyMakeBorder(frame, top, bottom, left, right, 
+                                         cv2.BORDER_CONSTANT, value=(0, 0, 0))
+            
+            # Run detection on the frame section
+            results = self.model(frame)[0]  # Get first result
+            
+            # Process detections
+            vehicle_count = 0
+            ambulance_detected = False
+            
+            # Process each detection
+            for det in results.boxes.data:  # Changed from xyxy to boxes.data
+                class_id = int(det[5])      # Class ID is in the 6th position
+                confidence = float(det[4])   # Confidence is in the 5th position
+                
+                if confidence > 0.5:  # Confidence threshold
+                    if class_id in constants.VEHICLE_CLASSES:
+                        vehicle_count += 1
+                    elif class_id == constants.AMBULANCE_CLASS:
+                        ambulance_detected = True
+            
+            # Draw annotations
+            annotated_frame = results.plot()  # Changed from render() to plot()
+            
+            return annotated_frame, vehicle_count, ambulance_detected
+            
+        except Exception as e:
+            print(f"Error processing frame: {e}")
+            return frame, 0, False
 
     def stop(self):
         """Signals the reader thread to stop."""
         self.running = False
         self.thread.join()
+
+class VisionSystem:
+    def __init__(self):
+        self.model = YOLO('yolov8n.pt')
+        self.video_source = None
+        self.regions = {
+            'north': [(0, 0), (640, 180)],    # Top region
+            'south': [(0, 300), (640, 480)],  # Bottom region
+            'east': [(440, 0), (640, 480)],   # Right region
+            'west': [(0, 0), (200, 480)]      # Left region
+        }
+
+    def start_video_feed(self, video_path):
+        """Initialize single video source"""
+        self.video_source = cv2.VideoCapture(video_path)
+        if not self.video_source.isOpened():
+            raise ValueError(f"Could not open video source: {video_path}")
+
+    def process_frame(self):
+        """Process single frame and detect vehicles in all regions"""
+        if self.video_source is None:
+            return None
+
+        ret, frame = self.video_source.read()
+        if not ret:
+            return None
+
+        results = {}
+        for region_name, coords in self.regions.items():
+            # Extract region of interest
+            roi = frame[coords[0][1]:coords[1][1], coords[0][0]:coords[1][0]]
+            
+            # Run YOLO detection
+            detections = self.model(roi, conf=0.25)[0]
+            
+            # Count vehicles and check for ambulances
+            vehicles = 0
+            ambulance_detected = False
+            
+            for det in detections.boxes.data.tolist():
+                cls = int(det[5])
+                conf = float(det[4])
+                
+                # Class 2 is car, 5 is bus, 7 is truck
+                if cls in [2, 5, 7] and conf > 0.25:
+                    vehicles += 1
+                # Custom class for ambulance (adjust class ID as needed)
+                elif cls == 8 and conf > 0.25:  
+                    ambulance_detected = True
+
+            results[region_name] = {
+                'vehicle_count': vehicles,
+                'ambulance_detected': ambulance_detected
+            }
+
+        return frame, results
+
+    def cleanup(self):
+        """Release video resources"""
+        if self.video_source is not None:
+            self.video_source.release()
